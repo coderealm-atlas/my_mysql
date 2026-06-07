@@ -175,6 +175,7 @@ class MonadicMysqlSession
             if (ec) return;                 // cancelled
             BOOST_LOG_SEV(self->lg, trivial::error)
                 << "[MonadicMysqlSession] get_connection exceeded timeout";
+            self->pool_.note_acquire_timeout();
             done_flag->store(true);
             // Cancel watchdog timer to prevent leak
             watchdog_timer->cancel();
@@ -217,6 +218,7 @@ class MonadicMysqlSession
             if (ec) {
               state.error = ec;
             } else {
+              self->pool_.note_acquire_success();
               state.conn =
                   MysqlSessionState::TrackedPooledConn(std::move(conn));
               self->pool_.inc_active();

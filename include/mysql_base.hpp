@@ -17,7 +17,11 @@
 #include <boost/mysql/resultset_view.hpp>
 #include <boost/shared_ptr.hpp>
 #include <boost/url.hpp>  // IWYU pragma: keep
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstdint>
+#include <iostream>
 #include <numbers>
 
 #include "openssl_thread_cleanup.hpp"
@@ -576,10 +580,36 @@ struct MysqlPoolWrapper {
     // std::cerr << "[instrument][active_conns] - now=" << v << std::endl;
   }
   int active() const { return active_conns_.load(); }
+  void note_acquire_success() { consecutive_acquire_timeouts_.store(0); }
+  void note_acquire_timeout() {
+    const int count = consecutive_acquire_timeouts_.fetch_add(1) + 1;
+    const int threshold = acquire_timeout_abort_threshold();
+    std::cerr << "[MysqlPoolWrapper] acquire timeout count=" << count
+              << " threshold=" << threshold << std::endl;
+    if (threshold > 0 && count >= threshold) {
+      std::cerr << "[MysqlPoolWrapper] repeated acquire timeouts; aborting "
+                   "process so the supervisor can restart a wedged pool"
+                << std::endl;
+      std::abort();
+    }
+  }
 
  private:
+  static int acquire_timeout_abort_threshold() {
+    const char* raw = std::getenv("MYSQL_POOL_ABORT_AFTER_ACQUIRE_TIMEOUTS");
+    if (raw == nullptr || *raw == '\0') {
+      return 0;
+    }
+    try {
+      return std::max(0, std::stoi(raw));
+    } catch (...) {
+      return 0;
+    }
+  }
+
   mysql::connection_pool pool_;
   bool stopped_{false};
   std::atomic<int> active_conns_{0};
+  std::atomic<int> consecutive_acquire_timeouts_{0};
 };
 }  // namespace sql
