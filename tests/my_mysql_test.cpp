@@ -1,27 +1,29 @@
 #include <gtest/gtest.h>
 
 #include <boost/asio/io_context.hpp>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
-#include <tuple>
+#include <mutex>
 #include <thread>
-#include <chrono>
+#include <tuple>
+#include <vector>
 
 #include "boost/di.hpp"
 #include "common_macros.hpp"
+#include "db_resetter.hpp"
 #include "io_context_manager.hpp"
 #include "misc_util.hpp"
 #include "mysql_monad.hpp"
 #include "result_monad.hpp"
-#include "tutil.hpp"  // IWYU pragma: keep
 #include "test_injectors.hpp"
-#include "db_resetter.hpp"
 #include "test_openssl_env.hpp"  // IWYU pragma: keep
+#include "tutil.hpp"             // IWYU pragma: keep
 
 // (Removed unused namespace alias and header to satisfy linter)
 
 // Using shared helpers from test_injectors namespace now
-
 
 static cjj365::IIoContextManager* io_context_manager_holder;
 // Global test environment to run once after all tests in this file
@@ -50,28 +52,34 @@ class MonadMysqlTest : public ::testing::Test {
   void SetUp() override {
     // Reset database for each test via RAII helper
     DbResetter resetter;
-    ASSERT_EQ(resetter.rc(), 0) << "Failed to reset test database. Command: " << resetter.command();
+    ASSERT_EQ(resetter.rc(), 0)
+        << "Failed to reset test database. Command: " << resetter.command();
 
     // Store injector as shared_ptr to keep it alive
-    injector_ = std::make_shared<Injector>(test_injectors::build_unit_test_injector());
+    injector_ =
+        std::make_shared<Injector>(test_injectors::build_unit_test_injector());
     session_factory_ = injector_->create<monad::MonadicMysqlSession::Factory>();
     session_ = session_factory_();
-    io_context_manager_holder = &injector_->create<cjj365::IIoContextManager&>();
+    io_context_manager_holder =
+        &injector_->create<cjj365::IIoContextManager&>();
   }
 
   void TearDown() override {
     // Release session before leak assertion
     session_.reset();
-    
+
     // Clear factory to release captures
     session_factory_ = nullptr;
-    
+
     // Release injector
     injector_.reset();
-    
-    // Idle wait loop: give async callbacks a short window to release final shared_ptr refs
-    // (observed occasional race under coverage/instrumentation builds)
-    for (int i = 0; i < 50 && monad::MonadicMysqlSession::instance_count.load() != 0; ++i) {
+
+    // Idle wait loop: give async callbacks a short window to release final
+    // shared_ptr refs (observed occasional race under coverage/instrumentation
+    // builds)
+    for (int i = 0;
+         i < 50 && monad::MonadicMysqlSession::instance_count.load() != 0;
+         ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     auto remaining = monad::MonadicMysqlSession::instance_count.load();
@@ -81,7 +89,8 @@ class MonadMysqlTest : public ::testing::Test {
         std::cerr << "[warn] MonadicMysqlSession leak count=" << remaining
                   << " (relaxed by MYSQL_TEST_RELAX_ASSERT)" << std::endl;
       } else {
-        ASSERT_EQ(remaining, 0) << "Leaked MonadicMysqlSession instances at test end";
+        ASSERT_EQ(remaining, 0)
+            << "Leaked MonadicMysqlSession instances at test end";
       }
     }
   }
@@ -123,8 +132,8 @@ TEST_F(MonadMysqlTest, only_one_row) {
         return session_->run_query("SELECT COUNT(*) FROM cjj365_users")
             .then([&](auto state) {
               EXPECT_FALSE(state.has_error());
-              auto result =
-                  state.expect_one_row_borrowed("Expected one row with count", 0, 0);
+              auto result = state.expect_one_row_borrowed(
+                  "Expected one row with count", 0, 0);
               EXPECT_TRUE(result.is_ok());
               EXPECT_EQ(result.value().at(0).as_int64(), 1);
               return IO<MysqlSessionState>::pure(std::move(state));
@@ -144,6 +153,47 @@ TEST_F(MonadMysqlTest, only_one_row) {
       });
 
   this->waitForCompletion();
+}
+
+TEST_F(MonadMysqlTest, concurrent_pool_acquire_stress) {
+  constexpr int kQueryCount = 64;
+  std::mutex mutex;
+  std::condition_variable cv;
+  int completed = 0;
+  int failures = 0;
+  std::vector<std::shared_ptr<monad::MonadicMysqlSession>> sessions;
+  sessions.reserve(kQueryCount);
+
+  for (int i = 0; i < kQueryCount; ++i) {
+    auto session = session_factory_();
+    sessions.push_back(session);
+    session->run_query("SELECT 1", std::chrono::seconds(10)).run([&](auto r) {
+      bool ok = r.is_ok();
+      if (ok) {
+        auto state = std::move(r.value());
+        ok = !state.has_error();
+        if (ok) {
+          auto one = state.expect_one_row_borrowed("expected SELECT 1", 0, 0);
+          ok = one.is_ok() && one.value().at(0).as_int64() == 1;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!ok) {
+          ++failures;
+        }
+        ++completed;
+      }
+      cv.notify_one();
+    });
+  }
+
+  std::unique_lock<std::mutex> lock(mutex);
+  ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(30),
+                          [&] { return completed == kQueryCount; }))
+      << "timed out waiting for concurrent MySQL queries, completed="
+      << completed;
+  EXPECT_EQ(failures, 0);
 }
 
 TEST_F(MonadMysqlTest, list_row_ok) {
@@ -268,8 +318,8 @@ TEST_F(MonadMysqlTest, maybe_one_row_borrowed) {
       .then([&](auto state) {
         DEBUG_PRINT("[debug] 9");
         // Test case: NULL value in specified column
-        auto result =
-            state.maybe_one_row_borrowed(0, 1);  // column 1 is email, which is NULL
+        auto result = state.maybe_one_row_borrowed(
+            0, 1);  // column 1 is email, which is NULL
         EXPECT_TRUE(result.is_ok());
         EXPECT_FALSE(result.value().has_value());
         return IO<MysqlSessionState>::pure(std::move(state));
@@ -312,9 +362,7 @@ TEST_F(MonadMysqlTest, expect_count) {
 TEST_F(MonadMysqlTest, expect_one_row_cols_gt_semantics) {
   using namespace monad;
   // Build a query returning exactly one row with 5 columns
-  session_
-      ->run_query(
-          "SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d, 5 AS e;")
+  session_->run_query("SELECT 1 AS a, 2 AS b, 3 AS c, 4 AS d, 5 AS e;")
       .then([&](auto state) {
         EXPECT_FALSE(state.has_error()) << state.diagnostics();
         // Should succeed when threshold < column count (5)
@@ -337,15 +385,16 @@ TEST_F(MonadMysqlTest, expect_one_row_cols_gt_semantics) {
 
 TEST_F(MonadMysqlTest, expect_one_value_unsupported_type) {
   using namespace monad;
-  session_
-      ->run_query("SELECT 42 AS answer;")
+  session_->run_query("SELECT 42 AS answer;")
       .then([&](auto state) {
         EXPECT_FALSE(state.has_error()) << state.diagnostics();
         // float is not a supported target type; should yield BAD_VALUE_ACCESS
-  auto unsupported = state.template expect_one_value<float>("unsupported float", 0);
+        auto unsupported =
+            state.template expect_one_value<float>("unsupported float", 0);
         EXPECT_TRUE(unsupported.is_err());
         if (unsupported.is_err()) {
-          EXPECT_EQ(unsupported.error().code, db_errors::PARSE::BAD_VALUE_ACCESS);
+          EXPECT_EQ(unsupported.error().code,
+                    db_errors::PARSE::BAD_VALUE_ACCESS);
         }
         return IO<MysqlSessionState>::pure(std::move(state));
       })

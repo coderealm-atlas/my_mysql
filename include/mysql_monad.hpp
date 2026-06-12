@@ -167,20 +167,23 @@ class MonadicMysqlSession
       // resolved.
       auto timeout_timer = std::make_shared<asio::steady_timer>(
           self->pool_.get().get_executor());
+      auto acquire_diag = std::make_shared<mysql::diagnostics>();
       timeout_timer->expires_after(timeout);
       timeout_timer->async_wait(
-          [done_flag, cb, self, timeout_timer,
+          [done_flag, cb, self, timeout_timer, acquire_diag,
            watchdog_timer](const boost::system::error_code& ec) mutable {
             if (done_flag->load()) return;  // already completed
             if (ec) return;                 // cancelled
             BOOST_LOG_SEV(self->lg, trivial::error)
-                << "[MonadicMysqlSession] get_connection exceeded timeout";
+                << "[MonadicMysqlSession] get_connection exceeded timeout"
+                << " diag=" << acquire_diag->server_message();
             self->pool_.note_acquire_timeout();
             done_flag->store(true);
             // Cancel watchdog timer to prevent leak
             watchdog_timer->cancel();
             MysqlSessionState state;
             state.error = boost::asio::error::timed_out;
+            state.diag = *acquire_diag;
             cb(IO<MysqlSessionState>::IOResult::Ok(std::move(state)));
           });
 
@@ -190,9 +193,10 @@ class MonadicMysqlSession
           << std::endl;
 #endif
       self->pool_.get().async_get_connection(
-          [self, cb = std::move(cb), done_flag, timeout_timer,
+          *acquire_diag,
+          [self, cb = std::move(cb), done_flag, timeout_timer, acquire_diag,
            watchdog_timer](boost::system::error_code ec,
-                            mysql::pooled_connection conn) mutable {
+                           mysql::pooled_connection conn) mutable {
             if (done_flag->load()) {
               // raced with timeout; release connection immediately if obtained
               if (!ec && conn.valid()) {
@@ -215,7 +219,11 @@ class MonadicMysqlSession
             // Cancel watchdog timer to prevent leak
             watchdog_timer->cancel();
             MysqlSessionState state;
+            state.diag = *acquire_diag;
             if (ec) {
+              BOOST_LOG_SEV(self->lg, trivial::error)
+                  << "[MonadicMysqlSession] async_get_connection error: "
+                  << ec.message() << " diag=" << acquire_diag->server_message();
               state.error = ec;
             } else {
               self->pool_.note_acquire_success();
@@ -228,9 +236,9 @@ class MonadicMysqlSession
               return;
             }
 
-            // Ensure all session-level time computations (NOW(), CURRENT_TIMESTAMP,
-            // date casts, etc.) behave as UTC. This avoids implicit dependence on
-            // MySQL server/session timezone.
+            // Ensure all session-level time computations (NOW(),
+            // CURRENT_TIMESTAMP, date casts, etc.) behave as UTC. This avoids
+            // implicit dependence on MySQL server/session timezone.
             auto tz_results = std::make_shared<mysql::results>();
             auto tz_diag = std::make_shared<mysql::diagnostics>();
             state.conn.get()->async_execute(
@@ -279,7 +287,7 @@ class MonadicMysqlSession
       state_ptr->conn.get()->async_execute(
           sql, state_ptr->results, state_ptr->diag,
           [cb = std::move(cb), state_ptr, self](mysql::error_code ec) mutable {
-      state_ptr->error = ec;
+            state_ptr->error = ec;
 #ifdef BB_MYSQL_VERBOSE
             const void* raw_conn_ptr_done =
                 state_ptr->conn.valid()
