@@ -1,6 +1,8 @@
 #pragma once
 
-#include <boost/asio.hpp>      // IWYU pragma: keep
+#include <boost/asio.hpp>  // IWYU pragma: keep
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/cancel_after.hpp>
 #include <boost/asio/ssl.hpp>  // IWYU pragma: keep
 #include <boost/json.hpp>      // IWYU pragma: keep
 #include <boost/log/core.hpp>
@@ -55,6 +57,8 @@ class MonadicMysqlSession
 
  public:
   using Factory = std::function<std::shared_ptr<MonadicMysqlSession>()>;
+  using QueryResult = MyResult<MysqlSessionState>;
+  using QueryAwaitable = asio::awaitable<QueryResult>;
   static inline std::atomic<int> instance_count{0};
   MonadicMysqlSession(MysqlPoolWrapper& pool, customio::IOutput& output)
       : pool_(pool), executor_(pool.get().get_executor()), output_(output) {
@@ -67,6 +71,56 @@ class MonadicMysqlSession
     --instance_count;
     DEBUG_PRINT(
         "[MonadicMysqlSession -] instance_count = " << instance_count.load());
+  }
+
+  asio::any_io_executor get_executor() const { return executor_; }
+
+  QueryAwaitable run_query_awaitable(
+      std::string sql, std::chrono::seconds timeout = std::chrono::seconds(5)) {
+    auto state_r = co_await acquire_connection_awaitable(timeout);
+    if (state_r.is_err()) {
+      co_return QueryResult::Err(std::move(state_r.error()));
+    }
+
+    auto state = std::move(state_r.value());
+    if (state.has_error() || !state.conn.valid()) {
+      co_return QueryResult::Ok(std::move(state));
+    }
+
+    ActiveConnectionGuard active_guard(pool_);
+    co_await initialize_connection_awaitable(state);
+    if (!state.has_error()) {
+      co_await execute_sql_awaitable(state, sql);
+    }
+    co_return QueryResult::Ok(std::move(state));
+  }
+
+  QueryAwaitable run_query_awaitable(
+      std::function<MyResult<std::string>(mysql::pooled_connection&)>
+          sql_generator,
+      std::chrono::seconds timeout = std::chrono::seconds(5)) {
+    auto state_r = co_await acquire_connection_awaitable(timeout);
+    if (state_r.is_err()) {
+      co_return QueryResult::Err(std::move(state_r.error()));
+    }
+
+    auto state = std::move(state_r.value());
+    if (state.has_error() || !state.conn.valid()) {
+      co_return QueryResult::Err(Error{1, state.error_message()});
+    }
+
+    ActiveConnectionGuard active_guard(pool_);
+    co_await initialize_connection_awaitable(state);
+    if (state.has_error()) {
+      co_return QueryResult::Err(state.sql_failed_error());
+    }
+
+    auto sql_r = sql_generator(state.conn.get());
+    if (sql_r.is_err()) {
+      co_return QueryResult::Err(std::move(sql_r.error()));
+    }
+    co_await execute_sql_awaitable(state, sql_r.value());
+    co_return QueryResult::Ok(std::move(state));
   }
 
   IO<MysqlSessionState> run_query(
@@ -127,6 +181,63 @@ class MonadicMysqlSession
   }
 
  private:
+  class ActiveConnectionGuard {
+   public:
+    explicit ActiveConnectionGuard(MysqlPoolWrapper& pool) : pool_(pool) {
+      pool_.inc_active();
+    }
+
+    ActiveConnectionGuard(const ActiveConnectionGuard&) = delete;
+    ActiveConnectionGuard& operator=(const ActiveConnectionGuard&) = delete;
+
+    ~ActiveConnectionGuard() { pool_.dec_active(); }
+
+   private:
+    MysqlPoolWrapper& pool_;
+  };
+
+  QueryAwaitable acquire_connection_awaitable(std::chrono::seconds timeout) {
+    mysql::diagnostics diag;
+    auto [ec, conn] = co_await pool_.get().async_get_connection(
+        diag, asio::cancel_after(timeout, asio::as_tuple(asio::use_awaitable)));
+
+    MysqlSessionState state;
+    state.diag = std::move(diag);
+    if (ec) {
+      if (ec == mysql::client_errc::no_connection_available) {
+        pool_.note_acquire_timeout();
+        state.error = asio::error::timed_out;
+      } else {
+        state.error = ec;
+      }
+      co_return QueryResult::Ok(std::move(state));
+    }
+
+    pool_.note_acquire_success();
+    state.conn = MysqlSessionState::TrackedPooledConn(std::move(conn));
+    co_return QueryResult::Ok(std::move(state));
+  }
+
+  asio::awaitable<void> initialize_connection_awaitable(
+      MysqlSessionState& state) {
+    mysql::results results;
+    mysql::diagnostics diag;
+    auto [ec] = co_await state.conn.get()->async_execute(
+        "SET time_zone = '+00:00'", results, diag,
+        asio::as_tuple(asio::use_awaitable));
+    if (ec) {
+      state.error = ec;
+      state.diag = std::move(diag);
+    }
+  }
+
+  asio::awaitable<void> execute_sql_awaitable(MysqlSessionState& state,
+                                              const std::string& sql) {
+    auto [ec] = co_await state.conn.get()->async_execute(
+        sql, state.results, state.diag, asio::as_tuple(asio::use_awaitable));
+    state.error = ec;
+  }
+
   IO<MysqlSessionState> get_connection(std::chrono::seconds timeout) {
     return IO<MysqlSessionState>([self = shared_from_this(), timeout](auto cb) {
 #ifdef BB_MYSQL_VERBOSE
