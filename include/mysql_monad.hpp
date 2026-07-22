@@ -32,6 +32,13 @@ using tcp = asio::ip::tcp;
 
 namespace monad {
 
+#if defined(MY_MYSQL_ENFORCE_COROUTINE_API)
+#define MY_MYSQL_LEGACY_QUERY_DEPRECATED                                  \
+  [[deprecated("Use run_query_awaitable() from coroutine code")]]
+#else
+#define MY_MYSQL_LEGACY_QUERY_DEPRECATED
+#endif
+
 using MysqlSessionState = sql::MysqlSessionState;
 using MysqlPoolWrapper = sql::MysqlPoolWrapper;
 
@@ -123,64 +130,54 @@ class MonadicMysqlSession
     co_return QueryResult::Ok(std::move(state));
   }
 
+  MY_MYSQL_LEGACY_QUERY_DEPRECATED
   IO<MysqlSessionState> run_query(
       const std::string& sql,
       std::chrono::seconds timeout = std::chrono::seconds(5)) {
-    static std::atomic<long long> qid_counter{0};
-    long long qid = ++qid_counter;
-    // Capture log stream locally to ensure lifetime extends across chained <<
-    // operations. There have been intermittent crashes here
-    // (RegisterStrongPasswordSucceeds test) indicating a potential lifetime or
-    // UB issue when returning temporary LogStream. Defensive: wrap logging in
-    // try/catch; logging must never crash query execution path.
-    return get_connection(timeout).then(
-        [self = shared_from_this(), sql, qid](MysqlSessionState state) mutable {
-          if (state.has_error()) {
-            return IO<MysqlSessionState>::pure(std::move(state));
-          }
-          return self->execute_sql(std::move(state), sql);
-        });
+    auto self = shared_from_this();
+    return query_awaitable_to_io([self, sql, timeout]() mutable {
+      return self->run_query_awaitable(std::move(sql), timeout);
+    });
   }
 
+  MY_MYSQL_LEGACY_QUERY_DEPRECATED
   IO<MysqlSessionState> run_query(
       std::function<MyResult<std::string>(mysql::pooled_connection&)>
           sql_generator,
       std::chrono::seconds timeout = std::chrono::seconds(5)) {
-    static std::atomic<long long> qid_counter{0};
-    long long qid = ++qid_counter;
-#ifdef BB_MYSQL_VERBOSE
-    std::cerr << "[instrument] run_query(gen) ENTER qid=" << qid
-              << " timeout=" << timeout.count() << "s" << std::endl;
-#endif
-    return get_connection(timeout).then(
-        [self = shared_from_this(), sql_generator = std::move(sql_generator),
-         qid](MysqlSessionState state) mutable {
-          if (state.has_error()) {
-            return IO<MysqlSessionState>::fail(Error{1, state.error_message()});
-          }
-          const void* raw_conn_ptr =
-              state.conn.valid() ? static_cast<const void*>(&state.conn.get())
-                                 : nullptr;
-#ifdef BB_MYSQL_VERBOSE
-          std::cerr << "[instrument] qid=" << qid
-                    << " acquired pooled_connection handle_addr="
-                    << raw_conn_ptr << std::endl;
-#endif
-          auto sql = sql_generator(state.conn.get());
-          if (sql.is_err()) {
-            return IO<MysqlSessionState>::fail(std::move(sql.error()));
-          }
-          if (self->output_.debug().is_enabled()) {
-            self->output_.debug()
-                << "[MonadicMysqlSession][qid=" << qid
-                << "] executing SQL on conn_handle_addr=" << raw_conn_ptr
-                << ": " << sql.value() << std::endl;
-          }
-          return self->execute_sql(std::move(state), sql.value());
+    auto self = shared_from_this();
+    return query_awaitable_to_io(
+        [self, sql_generator = std::move(sql_generator), timeout]() mutable {
+          return self->run_query_awaitable(std::move(sql_generator), timeout);
         });
   }
 
  private:
+  template <typename AwaitableFactory>
+  IO<MysqlSessionState> query_awaitable_to_io(AwaitableFactory factory) {
+    return IO<MysqlSessionState>(
+        [executor = executor_, factory = std::move(factory)](
+            typename IO<MysqlSessionState>::Callback callback) mutable {
+          asio::co_spawn(
+              executor,
+              complete_legacy_query(std::move(factory), std::move(callback)),
+              asio::detached);
+        });
+  }
+
+  template <typename AwaitableFactory>
+  static asio::awaitable<void> complete_legacy_query(
+      AwaitableFactory factory,
+      typename IO<MysqlSessionState>::Callback callback) {
+    try {
+      callback(co_await factory());
+    } catch (const std::exception& ex) {
+      callback(QueryResult::Err(Error{1, ex.what()}));
+    } catch (...) {
+      callback(QueryResult::Err(Error{1, "Unknown coroutine failure"}));
+    }
+  }
+
   class ActiveConnectionGuard {
    public:
     explicit ActiveConnectionGuard(MysqlPoolWrapper& pool) : pool_(pool) {
@@ -438,3 +435,5 @@ class MonadicMysqlSession
 };
 
 }  // namespace monad
+
+#undef MY_MYSQL_LEGACY_QUERY_DEPRECATED
