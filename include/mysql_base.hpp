@@ -499,10 +499,10 @@ inline mysql::pool_params params(const MysqlConfig& config) {
   params.database = config.database;
   params.thread_safe = config.thread_safe;
   params.multi_queries = config.multi_queries;
-  // Explicitly set pool sizes for diagnostics
-  // Set to 0 to avoid possible race during eager opening while diagnosing stall
-  params.initial_size = config.initial_size;  // open on-demand
-  params.max_size = config.max_size;          // allow up to 16
+  // Budget this pool separately from the server-wide connection limit.
+  params.initial_size = config.initial_size;
+  params.max_size = config.max_size;
+  params.ping_interval = std::chrono::seconds(config.ping_interval);
   // Instrument pool params
   std::cerr << "[instrument][pool_params] host="
             << (config.unix_socket.empty() ? config.host.c_str()

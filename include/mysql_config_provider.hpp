@@ -27,7 +27,7 @@ struct MysqlConfig {
   std::string username_socket;
   std::string password_socket;
   uint64_t initial_size{1};
-  uint64_t max_size{151};
+  uint64_t max_size{32};
   uint64_t ping_interval{3600};  // seconds, 0 to disable
 
   friend MysqlConfig tag_invoke(const json::value_to_tag<MysqlConfig>&,
@@ -84,6 +84,9 @@ struct MysqlConfig {
     jo["username_socket"] = mysqlConfig.username_socket;
     jo["password_socket"] = mysqlConfig.password_socket;
     jo["thread_safe"] = mysqlConfig.thread_safe;
+    jo["initial_size"] = mysqlConfig.initial_size;
+    jo["max_size"] = mysqlConfig.max_size;
+    jo["ping_interval"] = mysqlConfig.ping_interval;
     jv = std::move(jo);
   }
 };
@@ -113,10 +116,10 @@ class MysqlConfigProviderFile : public IMysqlConfigProvider {
                              app_properties.properties);
     config_ = json::value_to<MysqlConfig>(std::move(jv));
     // if any value starts with "${", it means unresolved env var}"
-    if(config_.host.find("${") != std::string::npos ||
-       config_.username.find("${") != std::string::npos ||
-       config_.password.find("${") != std::string::npos ||
-       config_.database.find("${") != std::string::npos) {
+    if (config_.host.find("${") != std::string::npos ||
+        config_.username.find("${") != std::string::npos ||
+        config_.password.find("${") != std::string::npos ||
+        config_.database.find("${") != std::string::npos) {
       output_.error() << "MySQL config contains unresolved environment "
                          "variables.";
       throw std::runtime_error(
